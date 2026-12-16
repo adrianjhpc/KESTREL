@@ -1,0 +1,34 @@
+name: flow_4d
+description: "4D Flow MRI multi-coil velocity-encoded reconstruction (e.g. CMRx4DFlow)"
+modality: flow_4d
+trajectory: cartesian
+ingest:
+  adapter: cmrx
+  filename_like: "*kdata*.mat"
+  axes: [venc, phase, coil, kz, ky, kx]
+stage0:
+  enabled: true
+  readout_ifft: true                 # 1D IFFT along fully-sampled kx for slice-parallel recon
+  coil_compress_channels: 0          # 0 = keep all coils
+  csm_method: espirit
+stage1:
+  solver: rss_ifft                   # swap to sense, bart_pics, or pytorch_unrolled
+  acceleration_range: [10, 50]
+  batch_size: 4
+storage:
+  default_backend: "${KESTREL_BACKEND:-raw-daos}"
+  dtype: complex64
+  chunk_axes: {venc: 1, phase: 1}    # remaining axes kept full inside each tile
+  compression: null
+stage2:
+  compute_velocity: true
+  compute_wss: false
+  metrics: [ssim, nrmse, rel_err, ang_err]
+  export_format: nifti
+hpc:
+  stage0_nodes: 1
+  stage12_nodes: 8
+  s1_ranks_per_node: 2
+  s1_workers: 8
+  s2_ranks_per_node: 4
+

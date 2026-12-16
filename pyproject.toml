@@ -12,11 +12,10 @@ dependencies = [
     "numpy",
     "pyyaml",
     "zarr",
-    "h5py",
 ]
 
 [project.optional-dependencies]
-mri = ["ismrmrd", "nibabel", "scipy"]
+mri = ["h5py", "ismrmrd", "nibabel", "scipy"]
 ai = ["torch"]
 dev = ["pytest", "ruff"]
 
