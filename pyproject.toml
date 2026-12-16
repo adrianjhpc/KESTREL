@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kestrel"
+version = "0.1.0"
+description = "K-space Engine for Scalable Tensor Reconstruction on DAOS/HPC"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pyyaml",
+    "zarr",
+    "h5py",
+]
+
+[project.optional-dependencies]
+mri = ["ismrmrd", "nibabel", "scipy"]
+ai = ["torch"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+kestrel = "kestrel.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
