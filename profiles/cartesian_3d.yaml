@@ -17,7 +17,7 @@ stage1:
 storage:
   default_backend: "${KESTREL_BACKEND:-raw-daos}"
   dtype: complex64
-  chunk_axes: {coil: 1}
+  chunk_axes: {phase: 1}
   compression: null
 stage2:
   metrics: [ssim, psnr, nrmse]

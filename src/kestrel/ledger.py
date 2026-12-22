@@ -23,13 +23,14 @@ class ScanLedger:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS scans (
-                    scan_key TEXT PRIMARY KEY,
+                    scan_key TEXT NOT NULL,
                     profile TEXT NOT NULL,
                     backend TEXT NOT NULL,
                     solver TEXT NOT NULL,
                     status TEXT NOT NULL,
                     metrics_json TEXT,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (scan_key, backend, solver)
                 )
                 """
             )
@@ -50,10 +51,8 @@ class ScanLedger:
                 """
                 INSERT INTO scans (scan_key, profile, backend, solver, status, metrics_json, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(scan_key) DO UPDATE SET
+                ON CONFLICT(scan_key, backend, solver) DO UPDATE SET
                     profile=excluded.profile,
-                    backend=excluded.backend,
-                    solver=excluded.solver,
                     status=excluded.status,
                     metrics_json=excluded.metrics_json,
                     updated_at=excluded.updated_at

@@ -80,8 +80,17 @@ class H5PosixStore(TensorStore):
 
     def close(self) -> None:
         if self._file is not None:
+            t0 = time.perf_counter()
             self._file.flush()
             self._file.close()
+            if self._stats.bytes_written > 0:
+                if os.environ.get("KESTREL_POSIX_FSYNC", "1") == "1" and self._h5_path.exists():
+                    fd = os.open(self._h5_path, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                self._stats.write_time_s += time.perf_counter() - t0
         self._file = None
         self._dset = None
 

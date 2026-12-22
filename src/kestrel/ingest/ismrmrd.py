@@ -108,8 +108,14 @@ class IsmrmrdIngestAdapter(IngestAdapter):
                 },
             )
             store.create(spec)
-            for p_idx in range(n_phase):
-                store.write_region((p_idx, slice(None), slice(None), slice(None), slice(None)), kspace[p_idx])
+            step = chunks[0]
+            for p0 in range(0, n_phase, step):
+                p1 = min(p0 + step, n_phase)
+                store.write_region(
+                    (slice(p0, p1), slice(None), slice(None), slice(None), slice(None)),
+                    kspace[p0:p1],
+                )
+
             return spec
         finally:
             dset.close()

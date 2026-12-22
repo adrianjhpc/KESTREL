@@ -50,6 +50,46 @@ class StoreStats:
     read_time_s: float = 0.0
     retries: int = 0
 
+    @property
+    def mib_written(self) -> float:
+        return self.bytes_written / (1024**2)
+
+    @property
+    def mib_read(self) -> float:
+        return self.bytes_read / (1024**2)
+
+    @property
+    def write_mib_s(self) -> float:
+        return self.mib_written / self.write_time_s if self.write_time_s > 0 else 0.0
+
+    @property
+    def read_mib_s(self) -> float:
+        return self.mib_read / self.read_time_s if self.read_time_s > 0 else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "mib_written": round(self.mib_written, 3),
+            "mib_read": round(self.mib_read, 3),
+            "write_time_s": round(self.write_time_s, 4),
+            "read_time_s": round(self.read_time_s, 4),
+            "write_mib_s": round(self.write_mib_s, 2),
+            "read_mib_s": round(self.read_mib_s, 2),
+            "retries": self.retries,
+        }
+
+    @classmethod
+    def merge(cls, stats_list: Sequence[StoreStats]) -> StoreStats:
+        backend = stats_list[0].backend if stats_list else "unknown"
+        return cls(
+            backend=backend,
+            bytes_written=sum(s.bytes_written for s in stats_list),
+            bytes_read=sum(s.bytes_read for s in stats_list),
+            write_time_s=sum(s.write_time_s for s in stats_list),
+            read_time_s=sum(s.read_time_s for s in stats_list),
+            retries=sum(s.retries for s in stats_list),
+        )
+
 
 def normalize_bounds(
     shape: tuple[int, ...], region: SliceTuple
