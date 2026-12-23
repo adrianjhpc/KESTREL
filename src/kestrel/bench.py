@@ -10,6 +10,8 @@ Designed for HPC storage comparisons across h5-posix, zarr-posix, zarr-daos, and
 """
 from __future__ import annotations
 
+from kestrel.storage.daos_handles import maybe_hydrate_from_env, serve_handle_file
+
 import argparse
 import itertools
 import json
@@ -156,8 +158,16 @@ def run_bench_write(
     eff_threads = 1 if store.backend_name == "h5-posix" else max(1, write_threads)
 
     t_wall0 = time.perf_counter()
+    hydrated = False
     with store:
+        t_open0 = time.perf_counter()
+        if store.backend_name in ("raw-daos", "zarr-daos"):
+            p_name = getattr(store, "pool", None) or getattr(store, "_pool", None)
+            c_name = getattr(store, "cont", None) or getattr(store, "_cont", None)
+            if p_name and c_name:
+                hydrated = maybe_hydrate_from_env(p_name, c_name)
         store.create(spec)
+        open_s = time.perf_counter() - t_open0
 
         def _write_one(vp: tuple[int, int]) -> None:
             v, p = vp
@@ -179,6 +189,7 @@ def run_bench_write(
                 list(ex.map(_write_one, slabs))
 
     wall_s = time.perf_counter() - t_wall0
+    io_s = max(0.0, wall_s - open_s)
     stats = store.stats.to_dict()
     total_mib = spec.nbytes / (1024**2)
     return {
@@ -189,7 +200,11 @@ def run_bench_write(
         "chunk_shape": list(chunk_shape),
         "total_gib": round(spec.gib, 3),
         "write_threads": eff_threads,
+        "handle_bcast": hydrated,
+        "open_s": round(open_s, 4),
+        "write_io_s": round(io_s, 4),
         "wall_s": round(wall_s, 4),
+        "write_io_mib_s": round(total_mib / io_s if io_s > 0 else 0.0, 2),
         "eff_write_mib_s": round(total_mib / wall_s if wall_s > 0 else 0.0, 2),
         "store_stats": stats,
     }
@@ -203,16 +218,37 @@ def run_bench_read(
     skip_seq: bool = False,
     n_patches: int = 64,
     patch_size: int = 32,
+    read_threads: int = 1,
+    seq_batch: int = 0,
     rank: int = 0,
     world: int = 1,
     seed: int = 123,
 ) -> dict[str, Any]:
     """Open an existing 6D store cold and benchmark slab streaming + random patch I/O."""
     solver = get_solver(solver_name)
+    # HDF5 file handles are not thread-safe for concurrent reads
+    eff_threads = 1 if store.backend_name == "h5-posix" else max(1, read_threads)
+    # Batch multiple slabs into one read_patches() call for raw-daos so DAOSRawTensor's
+    # internal sliding-window EQ pipelines all tiles without nested thread-pool contention.
+    if seq_batch > 0:
+        eff_seq_batch = seq_batch
+    elif hasattr(store, "iter_read_regions"):
+        # 0 = continuous zero-barrier streaming across all slabs
+        eff_seq_batch = 0
+    else:
+        eff_seq_batch = 1
 
     t_wall0 = time.perf_counter()
+    hydrated = False
     with store:
+        t_open0 = time.perf_counter()
+        if store.backend_name in ("raw-daos", "zarr-daos"):
+            p_name = getattr(store, "pool", None) or getattr(store, "_pool", None)
+            c_name = getattr(store, "cont", None) or getattr(store, "_cont", None)
+            if p_name and c_name:
+                hydrated = maybe_hydrate_from_env(p_name, c_name)
         store.open(mode="r")
+        open_s = time.perf_counter() - t_open0
         spec = store.spec
         n_v, n_p, n_c, n_z, n_y, n_x = spec.shape
         inner_axes = tuple(ax for ax in spec.axes if ax == "coil" or ax in SPATIAL_K_AXES)
@@ -225,16 +261,83 @@ def run_bench_read(
         if not skip_seq:
             all_slabs = list(itertools.product(range(n_v), range(n_p)))
             my_slabs = [vp for idx, vp in enumerate(all_slabs) if idx % world == rank]
-            t_seq0 = time.perf_counter()
-            for v, p in my_slabs:
-                region = (v, p, slice(None), slice(None), slice(None), slice(None))
-                kblock = store.read_region(region)
-                seq_bytes += int(kblock.nbytes)
+
+            def _score_kblock(kblock: np.ndarray) -> tuple[int, float]:
                 if not skip_fft:
                     img, _ = solver.reconstruct(kblock, inner_axes)
-                    checksum += float(img.mean())
+                    chk = float(img.mean())
                 else:
-                    checksum += float(np.abs(kblock[0, 0, 0, 0]))
+                    chk = float(np.abs(kblock[0, 0, 0, 0]))
+                return int(kblock.nbytes), chk
+
+            def _read_one_slab(vp: tuple[int, int]) -> tuple[int, float]:
+                v, p = vp
+                region = (v, p, slice(None), slice(None), slice(None), slice(None))
+                return _score_kblock(store.read_region(region))
+
+            t_seq0 = time.perf_counter()
+            if eff_seq_batch == 0 and hasattr(store, "iter_read_regions"):
+                all_regions = [
+                    (v, p, slice(None), slice(None), slice(None), slice(None))
+                    for v, p in my_slabs
+                ]
+                max_inflight = int(os.environ.get("RAW_STREAM_SLABS", str(max(12, eff_threads + 4))))
+                chks = [0.0] * len(my_slabs)
+                if skip_fft or eff_threads == 1:
+                    for idx, kb in store.iter_read_regions(all_regions, max_inflight=max_inflight):
+                        nb, chk = _score_kblock(kb)
+                        seq_bytes += nb
+                        chks[idx] = chk
+                        kb = None
+                else:
+                    pending_futs: list[tuple[int, Any]] = []
+                    with ThreadPoolExecutor(max_workers=eff_threads) as ex:
+                        for idx, kb in store.iter_read_regions(all_regions, max_inflight=max_inflight):
+                            pending_futs.append((idx, ex.submit(_score_kblock, kb)))
+                            kb = None
+                            if len(pending_futs) >= eff_threads * 2:
+                                p_idx, fut = pending_futs.pop(0)
+                                nb, chk = fut.result()
+                                seq_bytes += nb
+                                chks[p_idx] = chk
+                        for p_idx, fut in pending_futs:
+                            nb, chk = fut.result()
+                            seq_bytes += nb
+                            chks[p_idx] = chk
+                checksum = float(sum(chks))
+            elif store.backend_name == "raw-daos" or eff_seq_batch > 1:
+                # Single outer thread feeds batched regions into store.read_patches() so
+                # raw-daos owns all internal EQ worker threads with zero nested pool contention.
+                for b0 in range(0, len(my_slabs), eff_seq_batch):
+                    batch_regions = [
+                        (v, p, slice(None), slice(None), slice(None), slice(None))
+                        for v, p in my_slabs[b0 : b0 + eff_seq_batch]
+                    ]
+                    kblocks = store.read_patches(batch_regions)
+                    if not skip_fft and eff_threads > 1:
+                        with ThreadPoolExecutor(max_workers=eff_threads) as ex:
+                            for nb, chk in ex.map(_score_kblock, kblocks):
+                                seq_bytes += nb
+                                checksum += chk
+                    else:
+                        for kb in kblocks:
+                            nb, chk = _score_kblock(kb)
+                            seq_bytes += nb
+                            checksum += chk
+                        kb = None
+                    # Drop batch refs before next read_patches() so DAOSRawTensor's
+                    # refcount-safe output pool recycles the pre-faulted slab buffers.
+                    kblocks = None
+            elif eff_threads == 1:
+                for vp in my_slabs:
+                    nb, chk = _read_one_slab(vp)
+                    seq_bytes += nb
+                    checksum += chk
+            else:
+                with ThreadPoolExecutor(max_workers=eff_threads) as ex:
+                    for nb, chk in ex.map(_read_one_slab, my_slabs):
+                        seq_bytes += nb
+                        checksum += chk
             seq_s = time.perf_counter() - t_seq0
 
         # 2. Random spatial patch batching via read_patches() (simulates AI/iterative I/O)
@@ -253,7 +356,13 @@ def run_bench_read(
                 regions.append((v, p, slice(None), slice(None), slice(y0, y0 + py), slice(x0, x0 + px)))
 
             t_p0 = time.perf_counter()
-            patches = store.read_patches(regions)
+            # raw-daos deduplicates overlapping tiles and runs internal async EQ workers
+            # across the entire batch in a single read_patches() call.
+            if eff_threads == 1 or store.backend_name == "raw-daos":
+                patches = store.read_patches(regions)
+            else:
+                with ThreadPoolExecutor(max_workers=eff_threads) as ex:
+                    patches = list(ex.map(store.read_region, regions))
             patch_s = time.perf_counter() - t_p0
             patch_bytes = sum(int(arr.nbytes) for arr in patches)
 
@@ -267,12 +376,16 @@ def run_bench_read(
         "host": socket.gethostname(),
         "rank": rank,
         "world": world,
+        "read_threads": eff_threads,
+        "seq_batch": eff_seq_batch,
+        "handle_bcast": hydrated,
         "backend": store.backend_name,
         "shape": list(spec.shape),
         "chunk_shape": list(spec.chunk_shape),
         "slabs_read": len(my_slabs),
         "skip_fft": skip_fft,
         "skip_seq": skip_seq,
+        "open_s": round(open_s, 4),
         "seq_mib": round(seq_mib, 3),
         "seq_s": round(seq_s, 4),
         "seq_mib_s": round(seq_mib / seq_s if seq_s > 0 else 0.0, 2),
@@ -311,7 +424,9 @@ def aggregate_bench_reads(
     max_patch_s = max(float(r.get("patch_s", 0.0)) for r in reads)
     agg_patch_mib_s = agg_patch_mib / max_patch_s if max_patch_s > 0 else 0.0
 
+    max_open_s = max(float(r.get("open_s", 0.0)) for r in reads)
     max_wall_s = max(float(r.get("wall_s", 0.0)) for r in reads)
+    read_threads = max(int(r.get("read_threads", 1)) for r in reads)
     agg_total_mib = agg_seq_mib + agg_patch_mib
     max_phase_s = max_seq_s + max_patch_s
     if agg_seq_mib > 0 and agg_patch_mib == 0:
@@ -327,6 +442,8 @@ def aggregate_bench_reads(
         "run_id": run_id,
         "tag": tag or "read",
         "ranks": len(reads),
+        "read_threads": read_threads,
+        "max_open_s": round(max_open_s, 4),
         "agg_seq_mib": round(agg_seq_mib, 2),
         "max_seq_s": round(max_seq_s, 4),
         "agg_seq_mib_s": round(agg_seq_mib_s, 2),
@@ -340,7 +457,11 @@ def aggregate_bench_reads(
 
 def add_bench_subparser(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("bench", help="Run multi-node cold-read & scale 4D-Flow storage benchmark")
-    p.add_argument("--mode", choices=["write", "read", "all", "agg"], required=True)
+    p.add_argument(
+        "--mode",
+        choices=["write", "read", "all", "agg", "daos-handle-serve"],
+        required=True,
+    )
     p.add_argument("--backend", choices=["zarr-posix", "h5-posix", "zarr-daos", "raw-daos"], required=True)
     p.add_argument("--output", required=True, help="Directory for POSIX stores and benchmark JSON results")
     p.add_argument("--run-id", default="bench0", help="Unique run ID shared between writer and cold readers")
@@ -349,6 +470,13 @@ def add_bench_subparser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--shape", default=None, help="Explicit 6D shape: venc,phase,coil,kz,ky,kx")
     p.add_argument("--tile-spatial", type=int, default=0, help="Spatial (ky,kx) tile size; 0=full plane")
     p.add_argument("--write-threads", type=int, default=1, help="Writer threads (DAOS/Zarr only)")
+    p.add_argument("--read-threads", type=int, default=1, help="Reader threads per process (DAOS/Zarr only)")
+    p.add_argument(
+        "--seq-batch",
+        type=int,
+        default=0,
+        help="Slabs per batched read_patches() call in sequential pass (0=auto: zero-barrier streaming for raw-daos, 1 otherwise)",
+    )
     p.add_argument("--solver", default="rss_ifft")
     p.add_argument("--skip-fft", action="store_true", help="Pure I/O cold-read (skip FFT compute)")
     p.add_argument("--skip-seq", action="store_true", help="Skip sequential slab read (cold random-patch pass)")
@@ -360,12 +488,24 @@ def add_bench_subparser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--daos-pool", default=None)
     p.add_argument("--daos-cont", default=None)
     p.add_argument("--daos-prefix", default="kestrel_bench")
+    p.add_argument(
+        "--handle-file",
+        default=None,
+        help="Path for exported DAOS global handle JSON (used by --mode daos-handle-serve)",
+    )
 
 
 def cmd_bench(args: argparse.Namespace) -> None:
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
     tag = (args.tag or "").strip()
+
+    if args.mode == "daos-handle-serve":
+        if not args.daos_pool or not args.daos_cont:
+            raise ValueError("--mode daos-handle-serve requires --daos-pool and --daos-cont")
+        hfile = Path(args.handle_file) if args.handle_file else (out_dir / f"{args.run_id}_daos_handles.json")
+        serve_handle_file(args.daos_pool, args.daos_cont, hfile)
+        return
 
     if args.mode == "agg":
         summary = aggregate_bench_reads(out_dir, args.run_id, args.backend, tag=tag)
@@ -421,6 +561,8 @@ def cmd_bench(args: argparse.Namespace) -> None:
             skip_seq=args.skip_seq,
             n_patches=args.patches,
             patch_size=args.patch_size,
+            read_threads=args.read_threads,
+            seq_batch=args.seq_batch,
             rank=rank,
             world=world,
         )
